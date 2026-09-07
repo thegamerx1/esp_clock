@@ -20,11 +20,13 @@
 #include "utils.h"
 #include <mutex>
 #include <queue>
+#include "DisplayManager.h"
+#include "DisplayModules.h"
 
 #define MAX_TASKS 6
 
 // ---- PANEL CONFIG ----
-#define ENABLE_OTA 1
+#define ENABLE_OTA 0
 #define ENABLE_GIFS 1
 #define ENABLE_MQTT 1
 #define ENABLE_NTP 1
@@ -83,7 +85,7 @@ const char *mqtt_topic_ledcolor = "home/esp1/ledcolor";
 const char *mqtt_topic_disable_anims = "home/esp1/animdisable";
 const char *mqtt_topic_calendar = "home/esp1/calendar";
 const char *mqtt_topic_dht = "home/esp1/dht22";
-const char *mqtt_topic_dht_2 = "home/rpi/dht22";
+const char *mqtt_topic_dht_2 = "home/rpi_dht22/sensor";
 const char *mqtt_topic_log = "home/esp1/log";
 
 std::map<String, uint8_t> date_colors;
@@ -111,6 +113,8 @@ uint16_t myBLACK, myWHITE, myRED, myGREEN, myBLUE, myGRAY, myLightGRAY, myDarkRE
 
 volatile bool mqtt_ready = false;
 volatile bool mqtt_connected_state = false;
+
+DisplayManager *display_manager = new DisplayManager();
 
 enum MqttCmdType : uint8_t
 {
@@ -241,7 +245,7 @@ void log_task(void *pvParameters)
       }
       else
       {
-      vTaskDelay(pdMS_TO_TICKS(100));
+        vTaskDelay(pdMS_TO_TICKS(100));
       }
     }
     else
@@ -374,16 +378,16 @@ static void wifi_event_handler(
   {
     WIFI_CONNECTED = true;
     log_boot_message("WIFI", "Connected to wifi");
-    }
-    if (POWER_SAVING)
-    {
-      vTaskDelay(pdMS_TO_TICKS(60000));
-    }
-    else
-    {
-      vTaskDelay(pdMS_TO_TICKS(15000));
-    }
   }
+  if (POWER_SAVING)
+  {
+    vTaskDelay(pdMS_TO_TICKS(60000));
+  }
+  else
+  {
+    vTaskDelay(pdMS_TO_TICKS(15000));
+  }
+}
 
 void wifi_event_init()
 {
@@ -415,13 +419,10 @@ void wifi_task(void *pvParameters)
     }
     else
     {
-      IPAddress temp;
-      status_pingprimary = Ping.ping(primaryDNS);
-      status_pingsecondary = Ping.ping(secondaryDNS);
-      status_dns = WiFi.hostByName("google.com", temp);
       // status_dnssecondary = WiFi.hostByName("google.com", secondaryDNS);
     }
-    vTaskDelay(pdMS_TO_TICKS(5000));
+
+    vTaskDelay(pdMS_TO_TICKS(2000));
   }
 }
 
@@ -442,41 +443,41 @@ void enter_powersave()
   log_boot_message("ESP", "Entering power save mode");
 
   PANEL_BRIGHTNESS = 0;
-  esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+  // esp_wifi_set_ps(WIFI_PS_MAX_MODEM);
 
   POWER_SAVING = true;
   activate_power_save_fn = true;
 
-  esp_pm_config_esp32s3_t pm_config = {
-      .max_freq_mhz = 80,
-      .min_freq_mhz = 80,
-      .light_sleep_enable = true};
+  // esp_pm_config_esp32s3_t pm_config = {
+  //     .max_freq_mhz = 80,
+  //     .min_freq_mhz = 80,
+  //     .light_sleep_enable = true};
 
-  esp_pm_configure(&pm_config);
+  // esp_pm_configure(&pm_config);
 }
 
 void exit_powersave()
 {
   log_boot_message("ESP", "Exiting power save mode");
 
-  esp_pm_config_esp32s3_t pm_config = {
-      .max_freq_mhz = 240,
-      .min_freq_mhz = 240,
-      .light_sleep_enable = false};
+  // esp_pm_config_esp32s3_t pm_config = {
+  //     .max_freq_mhz = 240,
+  //     .min_freq_mhz = 240,
+  //     .light_sleep_enable = false};
 
-  esp_pm_configure(&pm_config);
+  // esp_pm_configure(&pm_config);
 
-  esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+  // esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
   POWER_SAVING = false;
   activate_power_save_fn = true;
 
-  for (int i = 0; i < MAX_TASKS; i++)
-  {
-    if (task_handles[i] != NULL)
-    {
-      vTaskResume(task_handles[i]);
-    }
-  }
+  // for (int i = 0; i < MAX_TASKS; i++)
+  // {
+  //   if (task_handles[i] != NULL)
+  //   {
+  //     vTaskResume(task_handles[i]);
+  //   }
+  // }
   PANEL_BRIGHTNESS = LAST_PANEL_BRIGHTNESS;
 }
 
@@ -548,20 +549,19 @@ void mqtt_callback(char *topic, byte *payload, unsigned int length)
     }
 
     xSemaphoreTake(calendar_mutex, portMAX_DELAY);
-      date_colors.clear();
-      JsonObject colors = doc.as<JsonObject>();
-      for (JsonPair p : colors)
-      {
-        String date = p.key().c_str();
-        date_colors[date] = p.value().as<uint8_t>();
-      }
+    date_colors.clear();
+    JsonObject colors = doc.as<JsonObject>();
+    for (JsonPair p : colors)
+    {
+      String date = p.key().c_str();
+      date_colors[date] = p.value().as<uint8_t>();
+    }
 
     xSemaphoreGive(calendar_mutex);
-      log_boot_message("CAL", "Updated");
+    log_boot_message("CAL", "Updated");
   }
   else if (strcmp(topic, mqtt_topic_ledcolor) == 0)
   {
-
     // LED_ONLY_COLOR = dma_display->color565(r,g,b);
   }
   else if (strcmp(topic, mqtt_topic_ledmode) == 0)
@@ -603,8 +603,10 @@ void mqtt_task(void *pvParameters)
         continue;
       }
       log_boot_message("MQTT", "Reconnecting to mqtt.");
+      mqttclient.loop();
       if (mqttclient.connect("ESP32Client", MQTT_USER, MQTT_PASS))
       {
+        mqttclient.loop();
         mqttclient.subscribe(mqtt_topic_dht_2);
         if (!mqttclient.subscribe(mqtt_topic_power))
         {
@@ -654,6 +656,7 @@ void mqtt_task(void *pvParameters)
 
     while (mqttclient.connected() && xQueueReceive(mqtt_queue, &cmd, 0) == pdPASS)
     {
+      mqttclient.loop();
       if (cmd.type == MQTT_CMD_PUBLISH)
       {
         bool ok = mqttclient.publish(cmd.topic, cmd.payload, cmd.retained);
@@ -666,7 +669,7 @@ void mqtt_task(void *pvParameters)
 
     if (POWER_SAVING)
     {
-      vTaskDelay(pdMS_TO_TICKS(200));
+      vTaskDelay(pdMS_TO_TICKS(100));
     }
     else
     {
@@ -692,10 +695,10 @@ void mqtt_publish(void *pvParameters)
                dht_humidity);
       xSemaphoreGive(dht_mutex);
 
-      if (!mqtt_enqueue_publish(mqtt_topic_dht, payload, false, pdMS_TO_TICKS(10)))
-      {
-        log_boot_message("MQTT", "Publish queue full for dht");
-    }
+      // if (!mqtt_enqueue_publish(mqtt_topic_dht, payload, false, pdMS_TO_TICKS(10)))
+      // {
+      //   log_boot_message("MQTT", "Publish queue full for dht");
+      // }
     }
 
     if (POWER_SAVING)
@@ -796,7 +799,7 @@ void GIFDraw(GIFDRAW *pDraw)
 
 void gif_task(void *pvParameters)
 {
-  while (!GIF_BUFFER || !dma_display)
+  while (!GIF_BUFFER || !display_manager)
   {
     vTaskDelay(pdMS_TO_TICKS(2500));
   }
@@ -841,6 +844,7 @@ void gif_task(void *pvParameters)
         break;
       }
       gif_index++;
+      display_manager->gif_module.set_last_hash(0);
       vTaskDelay(pdMS_TO_TICKS(frameDelay));
 
       then += frameDelay;
@@ -897,7 +901,7 @@ void configure_panel(bool double_buff)
 
   mxconfig.double_buff = double_buff;
   mxconfig.clkphase = false;
-  // mxconfig.latch_blanking = 2;
+  mxconfig.latch_blanking = 2;
   mxconfig.min_refresh_rate = 90;
   // mxconfig.i2sspeed = HUB75_I2S_CFG::HZ_10M;
 
@@ -947,11 +951,11 @@ void setup()
     delay(500);
     log_boot_message("ESP", "Connecting to WIFI");
   }
-  boot_message("WIFI OK!");
+  boot_message("WIFI OK");
   espClient.setCACert(CA_CERT);
 
   boot_message("PANEL!");
-  configure_panel(true);
+  configure_panel(false);
   LED_ONLY_COLOR = dma_display->color565(255, 0, 0);
 
 #if ENABLE_GIFS
@@ -985,7 +989,7 @@ void setup()
 
 #if ENABLE_MQTT
   xTaskCreate(mqtt_task, "mqtt_task", 8192, NULL, 0, &task_handles[1]);
-  xTaskCreate(mqtt_publish, "mqtt_publish", 8192, NULL, 0, &task_handles[2]);
+  // xTaskCreate(mqtt_publish, "mqtt_publish", 8192, NULL, 0, &task_handles[2]);
   xTaskCreate(log_task, "log_task", 5012, NULL, 0, &task_handles[4]);
 #endif
 #if ENABLE_GIFS
@@ -1005,9 +1009,11 @@ void setup()
       break;
     delay(300);
   }
+  boot_message("CLOCK OK");
 #endif
 
 #if ENABLE_OTA
+  boot_message("OTA!");
   ArduinoOTA.setPasswordHash(OTA_UPDATE_PASS);
   ArduinoOTA.onStart([]()
                      {
@@ -1030,6 +1036,7 @@ void setup()
   ArduinoOTA.onError([](ota_error_t error)
                      { log_boot_message("OTA", "Error[%u]: ", error); esp_restart(); });
   ArduinoOTA.begin();
+  boot_message("OTA OK");
 #endif
 
 #if ENABLE_MQTT
@@ -1040,20 +1047,8 @@ void setup()
     delay(100);
   }
   log_boot_message("ESP", "MQTT connected.");
+  boot_message("MQTT OK");
 #endif
-}
-
-void draw_dht(int temp, int hum)
-{
-  dma_display->setTextColor(myWHITE);
-  dma_display->print("T");
-  dma_display->setTextColor(myRED);
-  dma_display->printf("%02dC", temp);
-
-  dma_display->setTextColor(myWHITE);
-  dma_display->print("H");
-  dma_display->setTextColor(myBLUE);
-  dma_display->printf("%02d%%\n", hum);
 }
 
 void draw_guide()
@@ -1070,360 +1065,11 @@ void draw_guide()
   // dma_display->fillCircle(x2 - 5, 55, 5, rgb_color);
 }
 
-void draw_dht_avg()
-{
-  if (xSemaphoreTake(dht_mutex, pdMS_TO_TICKS(10)) == pdTRUE)
-  {
-    float temp_sum = 0;
-    float hum_sum = 0;
-    int count = 0;
-    struct SensorVals
-    {
-      float t;
-      float h;
-    };
-    SensorVals sensors[] = {
-        {dht_2_temperature, dht_2_humidity},
-        {dht_temperature, dht_humidity}};
-
-    for (int i = 0; i < 2; i++)
-    {
-      if (sensor_valid(sensors[i].t, sensors[i].h))
-      {
-        temp_sum += sensors[i].t;
-        hum_sum += sensors[i].h;
-        count++;
-      }
-    }
-
-    if (count > 0)
-    {
-      dma_display->setCursor(1, 6);
-      draw_dht(round_float(temp_sum / count), round_float(hum_sum / count));
-    }
-    xSemaphoreGive(dht_mutex);
-  }
-  else
-  {
-    log_boot_message("DHT22", "Failed to get dht22 mutex");
-  }
-}
-
-void draw_ram()
-{
-  dma_display->setTextSize(1);
-  dma_display->setTextColor(myGRAY);
-  uint32_t freeHeap = ESP.getFreeHeap();
-  uint32_t totalHeap = ESP.getHeapSize();
-  float freePercent = 100.0 - ((freeHeap * 100.0) / totalHeap);
-  freeHeap = ESP.getFreePsram();
-  totalHeap = ESP.getPsramSize();
-  float psfreePercent = 100.0 - ((freeHeap * 100.0) / totalHeap);
-  dma_display->setTextColor(myWHITE);
-  dma_display->print("R");
-  dma_display->setTextColor(myGRAY);
-  dma_display->printf("%2.f%%", freePercent);
-  dma_display->setTextColor(myWHITE);
-  dma_display->print("P");
-  dma_display->setTextColor(myGRAY);
-  dma_display->printf("%2.f%%\n", psfreePercent);
-}
-
-#define YEAR_PROGRESS_OFFSET_X 65
-#define YEAR_PROGRESS_OFFSET_Y 56
-#define YEAR_PROGRESS_L2_OFFSET 32
-void draw_year_progress()
-{
-  struct tm timeinfo;
-  getLocalTime(&timeinfo, 100);
-  int year = timeinfo.tm_year + 1900;
-  int month = timeinfo.tm_mon + 1;
-  int day = timeinfo.tm_mday;
-
-  // days per month
-  int mdays[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-
-  // leap year fix
-  int leap = (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
-  if (leap)
-    mdays[1] = 29;
-
-  // day-of-year (1 Jan = 0%)
-  int doy = 0;
-  for (int i = 0; i < month - 1; i++)
-    doy += mdays[i];
-  doy += day - 1; // make Jan 1 = 0
-
-  int total_days = leap ? 366 : 365;
-
-  double percent = (double)doy / (double)(total_days - 1) * 100.0;
-
-  dma_display->setTextColor(myWHITE);
-  dma_display->setCursor(YEAR_PROGRESS_OFFSET_X, YEAR_PROGRESS_OFFSET_Y + 5);
-  dma_display->printf("%d%% %d", (int)percent, year);
-
-  // dma_display->drawRect(YEAR_PROGRESS_OFFSET_X, YEAR_PROGRESS_OFFSET_Y, 62, 9, myWHITE);
-  dma_display->fillRect(YEAR_PROGRESS_OFFSET_X, YEAR_PROGRESS_OFFSET_Y + 6, (int)((percent / 100.0) * 61), 2, myWHITE);
-  dma_display->drawLine(YEAR_PROGRESS_OFFSET_X - 1, YEAR_PROGRESS_OFFSET_Y + 6, YEAR_PROGRESS_OFFSET_X - 1, YEAR_PROGRESS_OFFSET_Y + 7, myWHITE);
-  dma_display->drawLine(YEAR_PROGRESS_OFFSET_X + 62, YEAR_PROGRESS_OFFSET_Y, YEAR_PROGRESS_OFFSET_X + 62, YEAR_PROGRESS_OFFSET_Y + 8, myWHITE);
-  dma_display->drawLine(YEAR_PROGRESS_OFFSET_X + YEAR_PROGRESS_L2_OFFSET, YEAR_PROGRESS_OFFSET_Y, YEAR_PROGRESS_OFFSET_X + 61, YEAR_PROGRESS_OFFSET_Y, myWHITE);
-  if (percent > YEAR_PROGRESS_L2_OFFSET)
-  {
-    dma_display->fillRect(YEAR_PROGRESS_OFFSET_X + YEAR_PROGRESS_L2_OFFSET, YEAR_PROGRESS_OFFSET_Y + 1, (int)((percent / 100.0) * 61) - YEAR_PROGRESS_L2_OFFSET, 7, myWHITE);
-  }
-}
-
-#define CALENDAR_OFFSET_X 64
-#define CALENDAR_OFFSET_Y 0
-#define CALENDAR_CELL_W 9
-#define CALENDAR_CELL_H 8
-void draw_calendar(bool night)
-{
-  static bool blinkState = false;
-  static unsigned long lastBlink = 0;
-  const unsigned long blinkInterval = 1000;
-
-  struct tm timeinfo;
-  getLocalTime(&timeinfo, 100);
-
-  dma_display->setCursor(CALENDAR_OFFSET_X, CALENDAR_OFFSET_Y);
-
-  int current_year = timeinfo.tm_year + 1900;
-  int current_month = timeinfo.tm_mon + 1;
-  int current_day = timeinfo.tm_mday;
-
-  // Calculate previous and next month
-  int prev_month = current_month - 1;
-  int prev_year = current_year;
-  if (prev_month < 1)
-  {
-    prev_month = 12;
-    prev_year = current_year - 1;
-  }
-
-  int next_month = current_month + 1;
-  int next_year = current_year;
-  if (next_month > 12)
-  {
-    next_month = 1;
-    next_year = current_year + 1;
-  }
-
-  int current_days = days_in_month(current_year, current_month);
-  int prev_days = days_in_month(prev_year, prev_month);
-  int start_weekday = first_weekday_of_month(current_year, current_month);
-
-  dma_display->setTextSize(1);
-
-  if (!night)
-  {
-    // Draw weekdays at the top
-    for (int i = 0; i < 7; i++)
-    {
-      int x = CALENDAR_OFFSET_X + i * CALENDAR_CELL_W;
-      dma_display->setTextColor(myWHITE);
-      dma_display->setCursor(x + 1, CALENDAR_OFFSET_Y + 6);
-      char c[3] = {DAYS[i][0], DAYS[i][1], '\0'};
-      dma_display->print(c);
-    }
-    dma_display->drawFastHLine(CALENDAR_OFFSET_X, CALENDAR_OFFSET_Y + 6, 64 - 1, myWHITE);
-  }
-  int total_cells = 42;
-
-  xSemaphoreTake(calendar_mutex, portMAX_DELAY);
-
-  for (int cell = 0; cell < total_cells; cell++)
-  {
-    int row = cell / 7 + 1;
-    int col = cell % 7;
-
-    int x = CALENDAR_OFFSET_X + col * CALENDAR_CELL_W;
-    int y = CALENDAR_OFFSET_Y + row * CALENDAR_CELL_H;
-
-    int display_day;
-    int display_year;
-    int display_month;
-    bool is_current_month = false;
-    bool is_prev_month = false;
-    bool is_passed = false;
-    bool is_next_month = false;
-
-    if (cell < start_weekday)
-    {
-      // Previous month days
-      display_day = prev_days - start_weekday + cell + 1;
-      display_year = prev_year;
-      display_month = prev_month;
-      is_prev_month = true;
-    }
-    else if (cell < start_weekday + current_days)
-    {
-      // Current month days
-      display_day = cell - start_weekday + 1;
-      display_year = current_year;
-      display_month = current_month;
-      is_current_month = true;
-      is_passed = current_day > display_day;
-    }
-    else
-    {
-      // Next month days
-      display_day = cell - start_weekday - current_days + 1;
-      display_year = next_year;
-      display_month = next_month;
-      is_next_month = true;
-    }
-
-    String date_str = String(display_year) + "-" +
-                      String(display_month < 10 ? "0" : "") + String(display_month) + "-" +
-                      String(display_day < 10 ? "0" : "") + String(display_day);
-
-    dma_display->setCursor(x + 1, y + 6);
-
-    uint16_t textColor = myWHITE;
-    auto it = date_colors.find(date_str);
-    bool hasCalendarColor = (it != date_colors.end());
-
-    if (hasCalendarColor)
-    {
-      uint16_t bg_color = calendar_color(it->second);
-      if (SLEEP_CLOCK)
-      {
-        bg_color = brightenDown(bg_color);
-        dma_display->drawRect(x, y, CALENDAR_CELL_W, CALENDAR_CELL_H - 1, bg_color);
-      }
-      else
-      {
-        dma_display->fillRect(x, y, CALENDAR_CELL_W, CALENDAR_CELL_H - 1, bg_color);
-        textColor = useBlackText(bg_color) ? myBLACK : myWHITE;
-      }
-    }
-
-    bool is_today = false;
-
-    uint crosshair_y0 = y - 1;
-    uint crosshair_y1 = y + CALENDAR_CELL_H - 1;
-    uint crosshair_x1 = x + CALENDAR_CELL_W - 1;
-    if (is_current_month && display_day == current_day)
-    {
-      is_today = true;
-      unsigned long now = millis();
-      if (now - lastBlink >= blinkInterval)
-      {
-        blinkState = !blinkState;
-        lastBlink = now;
-      }
-
-      uint16_t color = blinkState ? myLightGRAY : myGRAY;
-
-      dma_display->drawRoundRect(x, crosshair_y0, CALENDAR_CELL_W, CALENDAR_CELL_H + 1, 0, myWHITE);
-      // Top
-      dma_display->drawFastHLine(x + 1, crosshair_y0, 3, color);
-      dma_display->drawFastHLine(crosshair_x1 - 3, crosshair_y0, 3, color);
-      dma_display->drawFastVLine(x, crosshair_y0 + 1, 3, color);
-      dma_display->drawFastVLine(crosshair_x1, crosshair_y0 + 1, 3, color);
-
-      // Bottom
-      dma_display->drawFastHLine(x + 1, crosshair_y1, 3, color);
-      dma_display->drawFastHLine(crosshair_x1 - 3, crosshair_y1, 3, color);
-      dma_display->drawFastVLine(x, crosshair_y1 - 3, 3, color);
-      dma_display->drawFastVLine(crosshair_x1, crosshair_y1 - 3, 3, color);
-      // dma_display->drawRoundRect(x, y, CALENDAR_CELL_W, CALENDAR_CELL_H - 1, 2, color);
-    }
-
-    if (is_prev_month || is_next_month)
-    {
-      if (hasCalendarColor)
-      {
-        dma_display->setTextColor(textColor);
-      }
-      else
-      {
-        dma_display->setTextColor(myGRAY);
-      }
-    }
-    else
-    {
-      dma_display->setTextColor(textColor);
-    }
-
-    if (is_prev_month || is_passed)
-    {
-      dma_display->drawLine(x, crosshair_y0, crosshair_x1, crosshair_y1 - 1, myRED);
-    }
-    dma_display->printf("%2d", display_day);
-  }
-
-  xSemaphoreGive(calendar_mutex);
-}
-
-#define STATUS_OFFSET_X 58
-#define STATUS_OFFSET_Y 1
-void draw_status()
-{
-  uint16_t wifistatus = mqtt_connected_state ? myGREEN : (WIFI_CONNECTED ? myOrange : myRED);
-  dma_display->fillRect(STATUS_OFFSET_X, STATUS_OFFSET_Y, 5, 5, wifistatus);
-
-  // DNS
-  uint16_t dnsstatus = myRED;
-  if (status_pingprimary || status_pingsecondary)
-    dnsstatus = myOrange;
-  if (status_pingprimary && status_pingsecondary)
-    dnsstatus = myGREEN;
-
-  dma_display->fillTriangle(
-      STATUS_OFFSET_X - 6, STATUS_OFFSET_Y + 4,
-      STATUS_OFFSET_X - 6 + 4, STATUS_OFFSET_Y + 4,
-      STATUS_OFFSET_X - 6 + 2, STATUS_OFFSET_Y,
-      dnsstatus);
-
-  uint16_t dnsstatus2 = status_dns ? myGREEN : myRED;
-  dma_display->fillCircle(STATUS_OFFSET_X - 6 - 4, STATUS_OFFSET_Y + 2, 2, dnsstatus2);
-}
-
-#define CLOCK_OFFSET_Y 29
-void draw_clock(bool night)
-{
-  struct tm timeinfo;
-  getLocalTime(&timeinfo, 100);
-  char buf[9];
-  strftime(buf, sizeof(buf), "%H:%M:%S", &timeinfo);
-  String time = String(buf);
-
-  dma_display->setFont(&FreeSerifBold12pt7b);
-  dma_display->setTextSize(1);
-  dma_display->setCursor(4, CLOCK_OFFSET_Y);
-
-  if (night)
-  {
-    dma_display->setTextColor(myLightGRAY);
-    dma_display->print(time.substring(0, 5));
-    // dma_display->setCursor(20, CLOCK_OFFSET_Y + 17);
-    // dma_display->print(time.substring(6, 9));
-  }
-  else
-  {
-    dma_display->setTextColor(myWHITE);
-    dma_display->print(time.substring(0, 5));
-    dma_display->setTextColor(myGRAY);
-    dma_display->setCursor(20, CLOCK_OFFSET_Y + 17);
-    dma_display->print(time.substring(6, 9));
-    dma_display->setTextColor(myWHITE);
-  }
-
-  dma_display->setFont(&TomThumb);
-  dma_display->setCursor(2, CLOCK_OFFSET_Y - 16);
-  dma_display->printf("%s, %d %s\n", DAYS[(timeinfo.tm_wday + 6) % 7], timeinfo.tm_mday, MONTHS[timeinfo.tm_mon]);
-}
-
 // ---- LOOP ----
 void loop()
 {
   static const uint32_t frameDelayMs = 1000 / 100;
   static uint32_t lastFrameTime = 0;
-  static int someVariableHoldingFPS = 0;
-  static unsigned long lastMillis = 0;
-  static int frames = 0;
 
 #if ENABLE_OTA
   ArduinoOTA.handle();
@@ -1435,19 +1081,18 @@ void loop()
 
   if (!WIFI_CONNECTED)
   {
-    dma_display->setBrightness8(PANEL_BRIGHTNESS);
-    LAST_PANEL_BRIGHTNESS = PANEL_BRIGHTNESS;
+    log_boot_message("WIFI", "Freezing loop for wifi");
+    esp_wifi_connect();
+    delay(1200);
   }
-  if (POWER_SAVING && activate_power_save_fn)
+
+  if (!POWER_MODE && activate_power_save_fn)
   {
+    display_manager->force_redraw();
     dma_display->clearScreen();
     dma_display->setBrightness8(0);
+    LAST_PANEL_BRIGHTNESS = 0;
     activate_power_save_fn = false;
-  }
-  else if (PANEL_BRIGHTNESS != LAST_PANEL_BRIGHTNESS && !POWER_SAVING)
-  {
-    dma_display->setBrightness8(PANEL_BRIGHTNESS);
-    LAST_PANEL_BRIGHTNESS = PANEL_BRIGHTNESS;
   }
   if (!POWER_MODE)
   {
@@ -1455,18 +1100,18 @@ void loop()
     return;
   }
 
-  if (SLEEP_CLOCK)
+  if (SLEEP_CLOCK && activate_power_save_fn)
   {
     dma_display->setBrightness8(5);
+    LAST_PANEL_BRIGHTNESS = 0;
     dma_display->clearScreen();
-    draw_clock(true);
-    draw_dht_avg();
-#if PANEL_DUAL
-    draw_calendar(true);
-#endif
-    dma_display->flipDMABuffer();
-    delay(5000);
-    return;
+    activate_power_save_fn = false;
+  }
+
+  if (PANEL_BRIGHTNESS != LAST_PANEL_BRIGHTNESS && POWER_MODE && !POWER_SAVING && !SLEEP_CLOCK)
+  {
+    dma_display->setBrightness8(PANEL_BRIGHTNESS);
+    LAST_PANEL_BRIGHTNESS = PANEL_BRIGHTNESS;
   }
 
   if (LED_ONLY_MODE)
@@ -1477,52 +1122,9 @@ void loop()
     return;
   }
 
-  uint32_t now = millis();
-  if (now - lastFrameTime >= frameDelayMs)
+  int damaged = display_manager->draw_all();
+  if (damaged)
   {
-    frames++;
-    if (now - lastMillis >= 1000)
-    {
-      someVariableHoldingFPS = frames;
-      frames = 0;
-      lastMillis = now;
-    }
-    lastFrameTime = now;
+    delay(8);
   }
-
-  uint32_t t = now / 8;
-
-  dma_display->clearScreen();
-
-  dma_display->setTextSize(1);
-
-  // draw_guide();
-
-  draw_dht_avg();
-
-  dma_display->setCursor(33, 63);
-  draw_ram();
-
-  dma_display->setCursor(1, 63);
-  dma_display->setTextColor(myWHITE);
-  dma_display->print("FPS");
-  dma_display->setTextColor(myGRAY);
-  dma_display->printf("%d", someVariableHoldingFPS);
-
-  draw_clock(false);
-  draw_status();
-
-#if PANEL_DUAL
-  draw_calendar(false);
-  draw_year_progress();
-#endif
-
-#if PANEL_TRIPLE && ENABLE_GIFS
-  if (!ANIM_DISABLE)
-  {
-    dma_display->drawRGBBitmap(64 * 2, 0, GIF_BUFFER, 64, 64);
-  }
-#endif
-
-  dma_display->flipDMABuffer();
 }

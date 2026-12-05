@@ -20,6 +20,7 @@
 #include "utils.h"
 #include <mutex>
 #include <queue>
+#include <atomic>
 #include "DisplayManager.h"
 #include "DisplayModules.h"
 
@@ -67,7 +68,11 @@ uint16_t *GIF_BUFFER;
 uint16_t gif_index;
 uint8_t PANEL_BRIGHTNESS;
 uint8_t LAST_PANEL_BRIGHTNESS;
-volatile bool WIFI_CONNECTED = false;
+std::atomic_bool WIFI_CONNECTED{false};
+std::atomic_bool WIFI_GOT_IP_PENDING{false};
+std::atomic_bool WIFI_DISCONNECTED_PENDING{false};
+std::atomic_bool WIFI_RETRY_PENDING{false};
+std::atomic<uint8_t> WIFI_LAST_DISCONNECT_REASON{0};
 volatile bool POWER_MODE = true;
 volatile bool POWER_SAVING = false;
 volatile bool OTA_UPDATING = false;
@@ -111,8 +116,8 @@ TaskHandle_t task_handles[MAX_TASKS] = {NULL};
 
 uint16_t myBLACK, myWHITE, myRED, myGREEN, myBLUE, myGRAY, myLightGRAY, myDarkRED, myDarkBLUE, myOrange;
 
-volatile bool mqtt_ready = false;
-volatile bool mqtt_connected_state = false;
+std::atomic_bool mqtt_ready{false};
+std::atomic_bool mqtt_connected_state{false};
 
 DisplayManager *display_manager = new DisplayManager();
 
@@ -219,7 +224,7 @@ void log_task(void *pvParameters)
   publish_task_running = true;
   while (publish_task_running)
   {
-    while (!mqtt_ready)
+    while (!mqtt_ready.load())
     {
       vTaskDelay(pdMS_TO_TICKS(500));
     }
@@ -361,69 +366,131 @@ bool status_pingprimary = false;
 bool status_pingsecondary = false;
 bool status_dns = false;
 
-static void wifi_event_handler(
-    void *arg,
-    esp_event_base_t event_base,
-    int32_t event_id,
-    void *event_data)
+static void wifi_event_handler(WiFiEvent_t event, WiFiEventInfo_t info)
 {
-  log_boot_message("WIFI", "Test");
-  if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED)
+  // Keep the Wi-Fi event callback short and non-blocking. Arduino-ESP32
+  // invokes it from a separate FreeRTOS task.
+  switch (event)
   {
-    WIFI_CONNECTED = false;
-    log_boot_message("WIFI", "disconnected to wifi");
-  }
+  case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+    WIFI_CONNECTED.store(true);
+    WIFI_RETRY_PENDING.store(false);
+    WIFI_GOT_IP_PENDING.store(true);
+    break;
 
-  if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_CONNECTED)
-  {
-    WIFI_CONNECTED = true;
-    log_boot_message("WIFI", "Connected to wifi");
-  }
-  if (POWER_SAVING)
-  {
-    vTaskDelay(pdMS_TO_TICKS(60000));
-  }
-  else
-  {
-    vTaskDelay(pdMS_TO_TICKS(15000));
+  case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+    WIFI_CONNECTED.store(false);
+    WIFI_LAST_DISCONNECT_REASON.store(info.wifi_sta_disconnected.reason);
+    WIFI_DISCONNECTED_PENDING.store(true);
+    WIFI_RETRY_PENDING.store(true);
+    break;
+
+  case ARDUINO_EVENT_WIFI_STA_LOST_IP:
+    WIFI_CONNECTED.store(false);
+    break;
+
+  default:
+    break;
   }
 }
 
 void wifi_event_init()
 {
-  esp_event_handler_instance_register(
-      WIFI_EVENT,
-      ESP_EVENT_ANY_ID,
-      &wifi_event_handler,
-      NULL,
-      NULL);
-
-  esp_event_handler_instance_register(
-      IP_EVENT,
-      IP_EVENT_STA_GOT_IP,
-      &wifi_event_handler,
-      NULL,
-      NULL);
+  WiFi.onEvent(wifi_event_handler);
 }
 
-void wifi_task(void *pvParameters)
+static void process_wifi_events()
 {
-  vTaskDelay(pdMS_TO_TICKS(1000));
-  while (1)
+  if (WIFI_DISCONNECTED_PENDING.exchange(false))
   {
-    if (!WIFI_CONNECTED)
+    const uint8_t reason = WIFI_LAST_DISCONNECT_REASON.load();
+    log_boot_message("WIFI", "Disconnected, reason=%u. Reconnect scheduled.", reason);
+  }
+
+  if (WIFI_GOT_IP_PENDING.exchange(false))
+  {
+    String ip = WiFi.localIP().toString();
+    log_boot_message("WIFI", "Got IP: %s", ip.c_str());
+  }
+}
+
+static void wifi_reconnect_task(void *pvParameters)
+{
+  static const uint32_t WIFI_RETRY_MIN_MS = 1000;
+  static const uint32_t WIFI_RETRY_MAX_MS = 30000;
+  uint32_t retry_delay = WIFI_RETRY_MIN_MS;
+
+  while (true)
+  {
+    if (WIFI_CONNECTED.load())
     {
-      log_boot_message("ESP", "Reconnect wifi");
-      delay(500);
-      esp_wifi_connect();
+      retry_delay = WIFI_RETRY_MIN_MS;
+      vTaskDelay(pdMS_TO_TICKS(500));
+      continue;
+    }
+
+    // One reconnect attempt per DISCONNECTED event. A failed connection
+    // attempt produces another DISCONNECTED event, which schedules the next
+    // retry. This avoids calling esp_wifi_connect() while it is already busy.
+    if (!WIFI_RETRY_PENDING.exchange(false))
+    {
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(retry_delay));
+
+    if (WIFI_CONNECTED.load())
+    {
+      retry_delay = WIFI_RETRY_MIN_MS;
+      continue;
+    }
+
+    log_boot_message("WIFI", "Reconnect attempt; backoff=%lu ms", (unsigned long)retry_delay);
+
+    if (!WiFi.reconnect())
+    {
+      // If the reconnect call itself could not be started, schedule another
+      // attempt instead of spinning on esp_wifi_connect().
+      WIFI_RETRY_PENDING.store(true);
+      log_boot_message("WIFI", "WiFi.reconnect() could not start");
     }
     else
     {
-      // status_dnssecondary = WiFi.hostByName("google.com", secondaryDNS);
+      // Normally a connection attempt ends in GOT_IP or another DISCONNECTED
+      // event. Guard against a driver attempt getting stuck forever.
+      const uint32_t attempt_started = millis();
+      while (!WIFI_CONNECTED.load() &&
+             !WIFI_RETRY_PENDING.load() &&
+             millis() - attempt_started < 15000)
+      {
+        vTaskDelay(pdMS_TO_TICKS(100));
+      }
+
+      if (!WIFI_CONNECTED.load() && !WIFI_RETRY_PENDING.load())
+      {
+        log_boot_message("WIFI", "Reconnect attempt timed out; resetting STA attempt");
+        WiFi.disconnect(false, false);
+        WIFI_RETRY_PENDING.store(true);
+      }
     }
 
-    vTaskDelay(pdMS_TO_TICKS(2000));
+    retry_delay = (retry_delay < WIFI_RETRY_MAX_MS / 2)
+                      ? retry_delay * 2
+                      : WIFI_RETRY_MAX_MS;
   }
+}
+
+static bool system_time_valid()
+{
+#if ENABLE_NTP
+  time_t now = time(nullptr);
+  struct tm timeinfo{};
+  localtime_r(&now, &timeinfo);
+  return timeinfo.tm_year > (2016 - 1900);
+#else
+  return true;
+#endif
 }
 
 void pause_tasks()
@@ -584,97 +651,191 @@ void mqtt_callback(char *topic, byte *payload, unsigned int length)
   }
 }
 
+static void build_mqtt_client_id(char *buffer, size_t buffer_size)
+{
+  const uint64_t chip_id = ESP.getEfuseMac();
+  snprintf(buffer,
+           buffer_size,
+           "ESP32Client-%04X%08X",
+           (unsigned int)((chip_id >> 32) & 0xFFFF),
+           (unsigned int)(chip_id & 0xFFFFFFFF));
+}
+
+static bool mqtt_subscribe_all()
+{
+  const char *topics[] = {
+      mqtt_topic_dht_2,
+      mqtt_topic_power,
+      mqtt_topic_animonly,
+      mqtt_topic_calendar,
+      mqtt_topic_disable_anims,
+      mqtt_topic_sleep_mode,
+      mqtt_topic_animation,
+      mqtt_topic_ledmode,
+      mqtt_topic_ledcolor,
+      mqtt_topic_brightness};
+
+  for (const char *topic : topics)
+  {
+    if (!mqttclient.subscribe(topic))
+    {
+      log_boot_message("MQTT", "Subscribe failed: %s", topic);
+      return false;
+    }
+  }
+
+  return true;
+}
+
 void mqtt_task(void *pvParameters)
 {
+  static const uint32_t MQTT_RETRY_MIN_MS = 1000;
+  static const uint32_t MQTT_RETRY_MAX_MS = 30000;
+
   mqttclient.setServer(MQTT_SERVER, MQTT_PORT);
   mqttclient.setCallback(mqtt_callback);
-  bool first_boot = true;
+  mqttclient.setKeepAlive(30);
+  mqttclient.setSocketTimeout(10);
+
+  if (!mqttclient.setBufferSize(1024))
+  {
+    log_boot_message("MQTT", "Failed to allocate 1024-byte MQTT buffer");
+  }
+
+  // Arduino-ESP32 defaults the TLS handshake timeout to 120 seconds.
+  // A shorter timeout prevents a dead broker/TLS negotiation from blocking
+  // this task for two minutes.
+  espClient.setHandshakeTimeout(15);
+
+  char mqtt_client_id[40];
+  build_mqtt_client_id(mqtt_client_id, sizeof(mqtt_client_id));
+
+  uint32_t next_mqtt_attempt = 0;
+  uint32_t retry_delay = MQTT_RETRY_MIN_MS;
+  bool waiting_for_clock_logged = false;
   MqttCmd cmd{};
 
   while (1)
   {
-    while (!mqttclient.connected())
+    if (!WIFI_CONNECTED.load())
     {
-      mqtt_ready = false;
-      mqtt_connected_state = false;
-      if (!WIFI_CONNECTED)
-      {
-        vTaskDelay(pdMS_TO_TICKS(first_boot ? 100 : 1000));
-        continue;
-      }
-      log_boot_message("MQTT", "Reconnecting to mqtt.");
-      mqttclient.loop();
-      if (mqttclient.connect("ESP32Client", MQTT_USER, MQTT_PASS))
-      {
-        mqttclient.loop();
-        mqttclient.subscribe(mqtt_topic_dht_2);
-        if (!mqttclient.subscribe(mqtt_topic_power))
-        {
-          mqttclient.publish(mqtt_topic_power, "on", true);
-        }
-        if (!mqttclient.subscribe(mqtt_topic_animonly))
-        {
-          mqttclient.publish(mqtt_topic_animonly, "off", true);
-        }
-        mqttclient.subscribe(mqtt_topic_calendar);
-        if (!mqttclient.subscribe(mqtt_topic_disable_anims))
-        {
-          mqttclient.publish(mqtt_topic_disable_anims, "off", true);
-        }
-        if (!mqttclient.subscribe(mqtt_topic_sleep_mode))
-        {
-          mqttclient.publish(mqtt_topic_sleep_mode, "off", true);
-        }
-        if (!mqttclient.subscribe(mqtt_topic_animation))
-        {
-          String frame = get_current_frame_safe();
-          mqttclient.publish(mqtt_topic_animation, frame.c_str(), true);
-        }
-        if (!mqttclient.subscribe(mqtt_topic_ledmode))
-        {
-          mqttclient.publish(mqtt_topic_ledmode, "off", true);
-        }
-        if (!mqttclient.subscribe(mqtt_topic_brightness))
-        {
-          char brightness_buf[16];
-          snprintf(brightness_buf, sizeof(brightness_buf), "%d", DEFAULT_BRIGHTNESS);
-          mqttclient.publish(mqtt_topic_brightness, brightness_buf, true);
-        }
+      mqtt_ready.store(false);
+      mqtt_connected_state.store(false);
 
-        log_boot_message("MQTT", "Connected to mqtt.");
-        break;
+      // Wi-Fi disconnects invalidate TCP sockets. Do not attempt MQTT until
+      // ARDUINO_EVENT_WIFI_STA_GOT_IP is received again.
+      if (mqttclient.connected())
+      {
+        espClient.stop();
       }
 
-      vTaskDelay(pdMS_TO_TICKS(first_boot ? 100 : 1000));
+      next_mqtt_attempt = 0;
+      retry_delay = MQTT_RETRY_MIN_MS;
+      vTaskDelay(pdMS_TO_TICKS(250));
+      continue;
     }
 
-    first_boot = false;
-
-    mqttclient.loop();
-    mqtt_ready = true;
-    mqtt_connected_state = mqttclient.connected();
-
-    while (mqttclient.connected() && xQueueReceive(mqtt_queue, &cmd, 0) == pdPASS)
+#if ENABLE_NTP
+    // X.509 validation needs a sane system clock. configTzTime() runs SNTP
+    // asynchronously, so wait here instead of starting TLS with a 1970 clock.
+    if (!system_time_valid())
     {
-      mqttclient.loop();
+      mqtt_ready.store(false);
+      mqtt_connected_state.store(false);
+      if (!waiting_for_clock_logged)
+      {
+        log_boot_message("MQTT", "Waiting for NTP before TLS connection");
+        waiting_for_clock_logged = true;
+      }
+      vTaskDelay(pdMS_TO_TICKS(500));
+      continue;
+    }
+    waiting_for_clock_logged = false;
+#endif
+
+    if (!mqttclient.connected())
+    {
+      mqtt_ready.store(false);
+      mqtt_connected_state.store(false);
+
+      const uint32_t now = millis();
+      if (next_mqtt_attempt == 0 || (int32_t)(now - next_mqtt_attempt) >= 0)
+      {
+        log_boot_message("MQTT", "Connecting as %s", mqtt_client_id);
+
+        if (mqttclient.connect(mqtt_client_id, MQTT_USER, MQTT_PASS))
+        {
+          if (mqtt_subscribe_all())
+          {
+            retry_delay = MQTT_RETRY_MIN_MS;
+            next_mqtt_attempt = 0;
+            mqtt_ready.store(true);
+            mqtt_connected_state.store(true);
+            log_boot_message("MQTT", "Connected and subscribed");
+          }
+          else
+          {
+            mqttclient.disconnect();
+            next_mqtt_attempt = millis() + retry_delay;
+            retry_delay = (retry_delay < MQTT_RETRY_MAX_MS / 2) ? retry_delay * 2 : MQTT_RETRY_MAX_MS;
+          }
+        }
+        else
+        {
+          const int mqtt_state = mqttclient.state();
+          log_boot_message("MQTT", "Connect failed, state=%d; retry in %lu ms", mqtt_state, (unsigned long)retry_delay);
+
+          if (mqtt_state == MQTT_CONNECT_FAILED)
+          {
+            char tls_error[128] = {0};
+            const int tls_code = espClient.lastError(tls_error, sizeof(tls_error));
+            log_boot_message("TLS", "Last error=%d: %s", tls_code, tls_error);
+          }
+
+          espClient.stop();
+          next_mqtt_attempt = millis() + retry_delay;
+          retry_delay = (retry_delay < MQTT_RETRY_MAX_MS / 2) ? retry_delay * 2 : MQTT_RETRY_MAX_MS;
+        }
+      }
+
+      vTaskDelay(pdMS_TO_TICKS(50));
+      continue;
+    }
+
+    if (!mqttclient.loop())
+    {
+      mqtt_ready.store(false);
+      mqtt_connected_state.store(false);
+      log_boot_message("MQTT", "Connection lost, state=%d", mqttclient.state());
+      espClient.stop();
+      retry_delay = MQTT_RETRY_MIN_MS;
+      next_mqtt_attempt = millis() + retry_delay;
+      vTaskDelay(pdMS_TO_TICKS(50));
+      continue;
+    }
+
+    mqtt_ready.store(true);
+    mqtt_connected_state.store(true);
+
+    // Limit each drain pass so incoming MQTT traffic and keepalive always get
+    // CPU time even if another task floods the publish queue.
+    int processed = 0;
+    while (processed < 8 && mqttclient.connected() && xQueueReceive(mqtt_queue, &cmd, 0) == pdPASS)
+    {
       if (cmd.type == MQTT_CMD_PUBLISH)
       {
-        bool ok = mqttclient.publish(cmd.topic, cmd.payload, cmd.retained);
-        if (!ok)
+        if (!mqttclient.publish(cmd.topic, cmd.payload, cmd.retained))
         {
           log_boot_message("MQTT", "Publish failed: %s", cmd.topic);
+          break;
         }
       }
+
+      mqttclient.loop();
+      processed++;
     }
 
-    if (POWER_SAVING)
-    {
-      vTaskDelay(pdMS_TO_TICKS(100));
-    }
-    else
-    {
-      vTaskDelay(pdMS_TO_TICKS(30));
-    }
+    vTaskDelay(pdMS_TO_TICKS(POWER_SAVING ? 100 : 30));
   }
 }
 
@@ -930,28 +1091,47 @@ void setup()
   boot_message(String(" ") + __TIME__);
 
   boot_message("WIFI!");
+  WiFi.mode(WIFI_STA);
+  // Use one deterministic reconnect owner instead of mixing Arduino's
+  // auto-reconnect with manual reconnect attempts.
+  WiFi.setAutoReconnect(false);
+  wifi_event_init();
+
   if (!WiFi.config(local_IP, gateway, subnet, primaryDNS, secondaryDNS))
   {
     log_boot_message("ESP", "STA Failed to configure");
   }
-  WiFi.setAutoReconnect(false);
-  wifi_event_init();
+
+  // WiFi.begin() starts the first connection attempt. Subsequent attempts
+  // are owned exclusively by wifi_reconnect_task.
+  WiFi.setHostname("IR-ESP");
   WiFi.begin(WIFI_SSID, WIFI_PASS);
-  esp_wifi_connect();
-  // xTaskCreate(wifi_task, "wifi_task", 4096, NULL, 2, NULL);
+  xTaskCreate(wifi_reconnect_task, "wifi_reconnect", 4096, NULL, 3, &task_handles[5]);
+
   boot_message("LittleFS!");
   if (!LittleFS.begin(false))
   {
     log_boot_message("ESP", "An Error has occurred while mounting SPIFFS");
   }
 
-  while (!WIFI_CONNECTED)
+  // Give the initial connection some time, but do not block the whole device
+  // forever if the AP is unavailable. The reconnect task continues afterward.
+  const uint32_t wifi_start = millis();
+  uint32_t last_wifi_wait_log = 0;
+  while (!WIFI_CONNECTED.load() && millis() - wifi_start < 15000)
   {
-    esp_wifi_connect();
-    delay(500);
-    log_boot_message("ESP", "Connecting to WIFI");
+    process_wifi_events();
+    const uint32_t now = millis();
+    if (now - last_wifi_wait_log >= 1000)
+    {
+      last_wifi_wait_log = now;
+      log_boot_message("ESP", "Waiting for WiFi IP...");
+    }
+    delay(100);
   }
-  boot_message("WIFI OK");
+
+  process_wifi_events();
+  boot_message(WIFI_CONNECTED.load() ? "WIFI OK" : "WIFI RETRY");
   espClient.setCACert(CA_CERT);
 
   boot_message("PANEL!");
@@ -987,29 +1167,30 @@ void setup()
 
   task_handles[0] = NULL;
 
-#if ENABLE_MQTT
-  xTaskCreate(mqtt_task, "mqtt_task", 8192, NULL, 0, &task_handles[1]);
-  // xTaskCreate(mqtt_publish, "mqtt_publish", 8192, NULL, 0, &task_handles[2]);
-  xTaskCreate(log_task, "log_task", 5012, NULL, 0, &task_handles[4]);
-#endif
 #if ENABLE_GIFS
   xTaskCreate(gif_task, "gif_task", 4096, NULL, 0, &task_handles[3]);
 #endif
 
 #if ENABLE_NTP
+  // Start SNTP before MQTT. TLS certificate validation depends on valid time.
   configTzTime(MY_TIMEZONE, NTP_SERVER, NTP_SERVER_FALLBACK);
 
   boot_message("WAIT CLOCK!");
-  while (true)
+  const uint32_t ntp_start = millis();
+  while (WIFI_CONNECTED.load() && !system_time_valid() && millis() - ntp_start < 10000)
   {
-
-    log_boot_message("ESP", "Wait clock...");
-    struct tm timeinfo;
-    if (getLocalTime(&timeinfo, 100))
-      break;
-    delay(300);
+    process_wifi_events();
+    delay(100);
   }
-  boot_message("CLOCK OK");
+  boot_message(system_time_valid() ? "CLOCK OK" : "CLOCK ASYNC");
+#endif
+
+#if ENABLE_MQTT
+  // PubSubClient is owned by a single task. Other tasks publish through
+  // mqtt_queue, avoiding concurrent access to the client object.
+  xTaskCreate(mqtt_task, "mqtt_task", 8192, NULL, 2, &task_handles[1]);
+  // xTaskCreate(mqtt_publish, "mqtt_publish", 8192, NULL, 0, &task_handles[2]);
+  xTaskCreate(log_task, "log_task", 5012, NULL, 0, &task_handles[4]);
 #endif
 
 #if ENABLE_OTA
@@ -1041,13 +1222,23 @@ void setup()
 
 #if ENABLE_MQTT
   boot_message("WAIT MQTT!");
-  while (!mqtt_ready)
+  const uint32_t mqtt_start = millis();
+  while (!mqtt_ready.load() && millis() - mqtt_start < 20000)
   {
-    log_boot_message("ESP", "Wait mqtt...");
+    process_wifi_events();
     delay(100);
   }
-  log_boot_message("ESP", "MQTT connected.");
-  boot_message("MQTT OK");
+
+  if (mqtt_ready.load())
+  {
+    log_boot_message("ESP", "MQTT connected.");
+    boot_message("MQTT OK");
+  }
+  else
+  {
+    log_boot_message("ESP", "MQTT not ready yet; reconnect task continues in background.");
+    boot_message("MQTT RETRY");
+  }
 #endif
 }
 
@@ -1079,12 +1270,10 @@ void loop()
   }
 #endif
 
-  if (!WIFI_CONNECTED)
-  {
-    log_boot_message("WIFI", "Freezing loop for wifi");
-    esp_wifi_connect();
-    delay(1200);
-  }
+  process_wifi_events();
+
+  // Wi-Fi reconnection is handled by wifi_reconnect_task. The main loop
+  // keeps running while the network is temporarily unavailable.
 
   if (!POWER_MODE && activate_power_save_fn)
   {
